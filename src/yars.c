@@ -343,21 +343,24 @@ int16_t yars_i16_run(YARS_CONST yarsCfgI16St * cfg,
 
     /* Compute adaptive filter parameters in Q8.24 */
     int64_t rinc_q24 = (state->freq_ratio > _YARS_ONE_Q24) ? state->freq_ratio : _YARS_ONE_Q24;
-    int64_t step_q24 = _YARS_ONE_Q48 / rinc_q24;
+    int64_t step_q24 = _YARS_ONE_Q48 / rinc_q24; /* Q8.24 < 1.0 */
 
     int32_t d = mul_2pwr64(((int64_t)cfg->ntaps - 1) * rinc_q24, -25);
     int32_t start_phase = mul_2pwr64((state->phase - mul_2pwr64(d, 24)) * step_q24, -24);
 
     /* Filtering */
-    int64_t acc = 0;  /* Use 64-bit accumulator to avoid overflow */
+    int32_t acc = 0;  /* Use 64-bit accumulator to avoid overflow */
     int16_t j = state->index;
 
     for (k = 0; k <= 2 * d; k++)
     {
         int32_t phase = start_phase + k * step_q24;   /* Q8.24 */
-        /* Q2.14 * Q8.24 (<=1.0) -> Q2.14 */
-        int64_t w = mul_2pwr64(((int64_t)_yars_i16_weight_calc(cfg, phase)) * step_q24, -24);
-        acc +=  ((int32_t)w) * ((int32_t)state->ring[j]); /* Q2.14 * Q1.15 */
+        /*As step_q24 <= 1.0 we may convert it to Q2.14 */
+        int32_t step_q14 = mul_2pwr32(step_q24, -10);
+        /* Q.2.14 (<=1.0) * Q.2.14 (<=1.0) = Q.2.28 (<=1.0) -> Q2.14 */
+        int32_t w = mul_2pwr32(_yars_i16_weight_calc(cfg, phase) * step_q14, -14);
+        /* Q2.14 (<=1.0) * Q1.15 = Q3.29 (-1.0 <= acc < 1.0)*/
+        acc +=  w * ((int32_t)state->ring[j]);
         if (--j < 0)
         {
             j = ring_size - 1;
@@ -367,6 +370,7 @@ int16_t yars_i16_run(YARS_CONST yarsCfgI16St * cfg,
     /* Advance phase */
     state->phase += state->freq_ratio;
 
+    /* Q3.29 (-1.0 <= acc < 1.0) -> Q1.15*/
     int32_t out = mul_2pwr32(acc, -14);
 
      if (out >= INT16_MAX)
