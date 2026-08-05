@@ -1,17 +1,21 @@
 # YARS – Yet Another ReSampler
 
-A high‑performance sample rate converter with arbitrary output/input frequency ratio.
+A high‑performance sample rate converter with arbitrary input/output frequency ratio.
 YARS implements a fractional‑delay filter based on a windowed sinc kernel, optimised for real‑time audio and general signal processing applications.
-It is written in C and provides a convenient Cython wrapper for Python, integrating seamlessly with NumPy.
+It is written in C and provides a convenient Cython wrapper for Python with seamless NumPy integration.
 
 ## Features
 
-- **Arbitrary resampling ratio** – `f_out / f_in` can be any positive float (≥ `2 / ntaps`).
+- **Arbitrary resampling ratio** – `f_in / f_out` can be any positive float (≥ `2 / ntaps` and ≤ YARS_MAX_RATIO (default 20)).
 - **High‑quality filtering** – uses a Kaiser window with 100 dB stop‑band attenuation (default).
 - **Polynomial approximation** – the Kaiser window is approximated by an even Chebyshev polynomial, reducing computational cost.
-- **Low latency** – state‑ful design with a ring buffer and a callback‑driven input.
+- **Low latency** – stateful design with a ring buffer and a callback‑driven input.
 - **C and Python APIs** – the core is in C, while Python bindings are generated with Cython.
 - **Filter design tools** – Python scripts (`make_filter.py`) allow custom filter design (taps, attenuation, polynomial degree).
+- **Three precision modes:**
+  - **f32** – 32‑bit floating‑point.
+  - **i32** – fixed‑point (Q1.31 data, Q8.24 phase).
+  - **i16** – fixed‑point (Q1.15 data, Q8.24 phase).
 
 ## Requirements
 
@@ -79,7 +83,7 @@ It is written in C and provides a convenient Cython wrapper for Python, integrat
         taps=taps,
         attenuation=attenuation,
         oversample=oversample,
-        max_polly_degree=max_degree,
+        max_poly_degree=max_degree,
         tolerance=tolerance
     )
     
@@ -90,7 +94,7 @@ It is written in C and provides a convenient Cython wrapper for Python, integrat
     print(f"ntaps        : {config['ntaps']}")
     print(f"fudge        : {config['fudge']:.10e}")
     print(f"window factor: {config['window']:.10e}")
-    print(f"polly degree : {len(config['polly'])}")
+    print(f"poly degree : {len(config['poly'])}")
     print(f"stop‑band attenuation achieved: {abs(stop_atten):.2f} dB")
     print(f"-3 dB frequency (normalised)  : {minus3db:.5f}")
     
@@ -109,8 +113,8 @@ It is written in C and provides a convenient Cython wrapper for Python, integrat
     t_in = np.linspace(0, duration, int(fs_in * duration), endpoint=False)
     x_in = np.sin(2 * np.pi * 440.0 * t_in)
     
-    # Resampling ratio: output rate = 12 kHz (ratio = 1.5)
-    ratio = 12000.0 / 8000.0
+    # Resampling ratio: output rate = 12 kHz (ratio = 0.67)
+    ratio = 8000.0 / 12000.0
     
     # Callback that feeds the resampler
     idx = 0
@@ -134,7 +138,7 @@ It is written in C and provides a convenient Cython wrapper for Python, integrat
     y_out = np.array(y_out)
     
     # Time axis for output (based on output sample rate)
-    fs_out = ratio * fs_in
+    fs_out = fs_in / ratio
     t_out = np.linspace(0, duration, len(y_out), endpoint=False)
     
     # Plot input vs output
@@ -152,6 +156,7 @@ It is written in C and provides a convenient Cython wrapper for Python, integrat
  * Usage with C
     ```C
     #include <stdio.h>
+    #include <string.h>
     #include <math.h>
     #include "yars.h"
 
@@ -180,8 +185,10 @@ It is written in C and provides a convenient Cython wrapper for Python, integrat
         const double f_out = 16000.0;    /* output sample rate (Hz) */
         const double ratio = f_in / f_out;   /* = 0.5 (f_in / f_out) */
 
-        /* Ring buffer — default size (79) */
-        YARS_F32_DEFAULT_RING(ring_buf);    /* declares array float ring_buf[79] */
+        /* Ring buffer: size = ntaps * YARS_MAX_RATIO, default ntaps = 79, YARS_MAX_RATIO = 20 */
+        YARS_F32_DEFAULT_RING(ring_buf);
+        /* Zero the buffer to avoid garbage on first reads */
+        memset(ring_buf, 0, sizeof(ring_buf));
 
         /* Initialise resampler state */
         yarsStateF32St state = YARS_F32_STATE_INITIALIZER(ring_buf, (float)ratio);
