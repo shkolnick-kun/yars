@@ -384,3 +384,62 @@ int16_t yars_i16_run(YARS_CONST yarsCfgI16St * cfg,
 
     return (int16_t)out;
 }
+
+/*===========================================================================*/
+float yars_f32_run_ver2(YARS_CONST yarsCfgF32StVer2 * cfg,
+                   yarsStateF32St * state,
+                   float (*input_cb)(void *),
+                   void * cbarg)
+{
+    uint16_t ring_size = cfg->ntaps * YARS_MAX_RATIO;
+    int32_t k;
+
+    /* Read enough input samples */
+    while (state->phase > 0.0f)
+    {
+        if (++state->index >= ring_size)
+        {
+            state->index = 0;
+        }
+        state->ring[state->index] = input_cb(cbarg);
+        state->phase -= 1.0f;
+    }
+
+    /* Clamp the frequency ratio (f_in / f_out) to avoid excessive decimation */
+    if (state->freq_ratio < 2.0f / cfg->ntaps)
+    {
+        state->freq_ratio = 2.0f / cfg->ntaps;
+    }
+
+    if (state->freq_ratio > YARS_MAX_RATIO)
+    {
+        state->freq_ratio = YARS_MAX_RATIO;
+    }
+
+    /* Compute adaptive filter parameters */
+    float rinc = (state->freq_ratio > 1.0f) ? state->freq_ratio : 1.0f;
+    float step = 1.0f / rinc;
+    int32_t tmp = (cfg->ntaps - 1) / 2;
+    int32_t d  =  roundf(tmp * rinc);
+    float start_phase = (state->phase - (float)d) * step;
+
+    /* Filtering */
+    float out = 0.0f;
+    int16_t j = state->index;
+
+    for (k = 0; k <= 2 * d; k++)
+    {
+        float phase = start_phase + (float)k * step;
+        out += yars_f32_weight_ver2(cfg, phase) * step * state->ring[j];
+
+        if (--j < 0)
+        {
+            j = ring_size - 1;
+        }
+    }
+
+    /* Advance phase */
+    state->phase += state->freq_ratio;
+
+    return out;
+}

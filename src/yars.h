@@ -652,4 +652,69 @@ int16_t yars_i16_run(YARS_CONST yarsCfgI16St * cfg,
                      int16_t (*input_cb)(void *),
                      void * cbarg);
 
+/*===========================================================================*/
+typedef struct {
+    float a;
+    float b;
+    float c;
+    float d;
+} yarsSplineSegF32St;
+
+/**
+ * \brief Resampler configuration (spline-based, f32).
+ *
+ * All fields are const: the config is expected to live in flash.
+ * Number of intervals: n_seg. Spline domain: x in [0, n_seg/npu].
+ * Outside the domain the weight is zero.
+ */
+typedef struct {
+    YARS_CONST yarsSplineSegF32St * seg; /**< n_seg cubic segments (AoS) */
+    YARS_CONST uint32_t nseg;            /**< Number of intervals = n_intervals */
+    YARS_CONST uint16_t ntaps;           /**< Number of filter taps */
+    YARS_CONST uint8_t  npu;             /**< Spline nodes per unit x */
+} yarsCfgF32StVer2;
+
+/**
+ * \brief Compute a filter tap weight (f32) using cubic-spline interpolation.
+ *
+ * \param cfg  Spline configuration (seg, nseg, npu).
+ * \param x    Phase in input-sample units, relative to filter centre.
+ * \return     Spline value at |x|, or 0 outside [0, nseg/npu] and for NaN.
+ */
+static inline float yars_f32_weight_ver2(YARS_CONST yarsCfgF32StVer2 * cfg, float x)
+{
+    float ax = (x >= 0.0f) ? x : -x;
+
+    if (!(ax >= 0.0f)) {
+        return 0.0f;   /* NaN */
+    }
+
+    ax *= (float)cfg->npu;
+
+    uint32_t i  = (uint32_t)ax;
+
+    if (i >= cfg->nseg) {
+        return 0.0f;
+    }
+
+    float    fx = ax - (float)i;
+
+    YARS_CONST yarsSplineSegF32St * s = cfg->seg + i;
+    return s->a + fx * (s->b + fx * (s->c + fx * s->d));
+}
+
+/**
+ * \brief Perform one resampling step (f32, spline-based weight).
+ *
+ * \param cfg      Spline-based configuration (seg, nseg, ntaps, npu).
+ * \param state    Resampler state (shared with the polynomial-based version).
+ * \param input_cb Callback returning the next input sample.
+ * \param cbarg    Argument passed to the callback.
+ * \return Next output sample.
+ */
+float yars_f32_run_ver2(YARS_CONST yarsCfgF32StVer2 * cfg,
+                   yarsStateF32St * state,
+                   float (*input_cb)(void *),
+                   void * cbarg);
+
 #endif /* YARS_H */
