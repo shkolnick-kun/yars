@@ -11,7 +11,6 @@
     Unless required by applicable law or agreed to in writing,
     software distributed under the License is distributed on an "AS IS" BASIS,
     WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-
     See the License for the specific language governing permissions
     and limitations under the License.
 """
@@ -31,6 +30,12 @@ Three precision modes are available:
     - YARS_I32 : 32‑bit fixed‑point (Q1.30 data, Q8.24 phase)
     - YARS_I16 : 16‑bit fixed‑point (Q1.15 data, Q8.24 phase)
 
+A second‑generation floating‑point API is also provided (spline‑based weight
+function, see `yarsCfgF32StVer2` in yars.h):
+    - `weight2`       : evaluate spline‑based filter weights
+    - `Resampler2`    : spline‑based resampler
+    - `print_cfg2`    : emit a C config for the spline‑based resampler
+
 Examples:
     >>> import numpy as np
     >>> from yarspy import Resampler, YARS_F32
@@ -38,6 +43,16 @@ Examples:
     ...     return np.sin(2 * np.pi * 440.0 * t)  # example
     >>> res = Resampler(input_cb=source, ratio=2.0, mode=YARS_F32)
     >>> output = res()  # get next resampled sample
+
+    Second‑generation (spline) usage:
+    >>> from make_filter2 import make_filter
+    >>> from yarspy import Resampler2, weight2, print_cfg2
+    >>> cfg, *_ = make_filter(79, 100.0, oversample=2000, npu=16,
+    ...                       verbose=False)
+    >>> w = weight2(x_array, cfg)
+    >>> res = Resampler2(input_cb=source, ratio=1.5, cfg=cfg)
+    >>> out = res()
+    >>> print_cfg2(cfg, name='yars_f32_79tap_npu16')
 """
 
 from libc cimport stdint
@@ -91,6 +106,25 @@ cdef extern from "yars.c":
     cdef float yars_f32_weight(yarsCfgF32St * cfg, float x)
     cdef float yars_f32_run(yarsCfgF32St * cfg, yarsStateF32St * state,
                             float (*input_cb)(void *), void * cbarg)
+
+    # ---------- f32 ver2 (spline-based weight) ----------
+    ctypedef struct yarsSplineSegF32St:
+        float a
+        float b
+        float c
+        float d
+
+    ctypedef struct yarsCfgF32StVer2:
+        yarsSplineSegF32St * seg
+        _uint32_t nseg
+        _uint16_t ntaps
+        _uint8_t  npu
+
+    cdef float yars_f32_weight_ver2(yarsCfgF32StVer2 * cfg, float x)
+    cdef float yars_f32_run_ver2(yarsCfgF32StVer2 * cfg,
+                                 yarsStateF32St * state,
+                                 float (*input_cb)(void *),
+                                 void * cbarg)
 
     # ---------- i32 ----------
     ctypedef struct yarsStateI32St:
@@ -240,6 +274,54 @@ def convert_cfg_to_fixed(cfg, target='i32'):
     }
 
 
+def _ver2_seg_arrays(dict cfg):
+    """
+    Extract and validate spline segment arrays from a ver2 config dict.
+
+    The input dictionary must contain the keys:
+        'a_fit', 'b_fit', 'c_fit', 'd_fit' (iterables of floats),
+        'ntaps' (int),
+        'npu'   (int).
+
+    Optional keys:
+        'n_intervals' (int) — if present, checked against len(a_fit).
+
+    Args:
+        cfg (dict): Spline configuration (e.g. from make_filter2.make_filter).
+
+    Returns:
+        tuple: (a, b, c, d, nseg, ntaps, npu) where a..d are contiguous
+            float32 ndarrays, nseg/ntaps/npu are Python ints already
+            validated against their C field ranges.
+    """
+    cdef np.ndarray a = np.ascontiguousarray(cfg['a_fit'], dtype=np.float32)
+    cdef np.ndarray b = np.ascontiguousarray(cfg['b_fit'], dtype=np.float32)
+    cdef np.ndarray c = np.ascontiguousarray(cfg['c_fit'], dtype=np.float32)
+    cdef np.ndarray d = np.ascontiguousarray(cfg['d_fit'], dtype=np.float32)
+
+    cdef int nseg = len(a)
+    if len(b) != nseg or len(c) != nseg or len(d) != nseg:
+        raise ValueError(
+            "a_fit, b_fit, c_fit, d_fit must have the same length")
+    if 'n_intervals' in cfg and int(cfg['n_intervals']) != nseg:
+        raise ValueError(
+            f"n_intervals ({cfg['n_intervals']}) != len(a_fit) ({nseg})")
+    if nseg <= 0:
+        raise ValueError("empty spline")
+    if nseg > 0xFFFFFFFF:
+        raise ValueError("nseg overflows uint32_t")
+
+    ntaps = int(cfg['ntaps'])
+    if ntaps <= 0 or ntaps > 0xFFFF:
+        raise ValueError("ntaps out of uint16_t range")
+
+    npu = int(cfg['npu'])
+    if npu <= 0 or npu > 255:
+        raise ValueError("npu out of uint8_t range")
+
+    return a, b, c, d, nseg, ntaps, npu
+
+
 # ------------------------------------------------------------------------------
 #  Вспомогательные функции для print_cfg
 # ------------------------------------------------------------------------------
@@ -361,6 +443,84 @@ def print_cfg(cfg, mode=None, prefix='', name='my_cfg'):
         _print_fixed(cfg, target='i16', prefix=prefix)
     else:
         raise ValueError("mode must be YARS_F32, YARS_I32, YARS_I16 or None")
+
+
+# ------------------------------------------------------------------------------
+#  Public function print_cfg2 (spline-based f32 config, C code)
+# ------------------------------------------------------------------------------
+
+def _print_c_code_ver2(cfg, prefix='', name='my_cfg', precision=10):
+    """
+    Генерирует C-код для spline-конфигурации (yarsCfgF32StVer2).
+
+    Args:
+        cfg (dict): Spline configuration (a_fit, b_fit, c_fit, d_fit,
+            ntaps, npu; optional n_intervals, fudge, window, half_width,
+            spline_max_err).
+        prefix (str): Prefix added before every printed line.
+        name (str): Base name for generated C symbols.
+        precision (int): Number of significant digits for float literals.
+    """
+    a, b, c, d, nseg, ntaps, npu = _ver2_seg_arrays(cfg)
+
+    seg_name = f"{name}_seg"
+    cfg_name = f"{name}_cfg"
+
+    print(f"{prefix}/* ============================================================")
+    print(f"{prefix} * Generated by yarspy.print_cfg2 -- do not edit by hand.")
+    print(f"{prefix} * config: {name}")
+    print(f"{prefix} * ntaps={ntaps}  npu={npu}  nseg={nseg}")
+    if 'fudge' in cfg:
+        print(f"{prefix} * fudge={cfg['fudge']:.{precision}e}  "
+              f"window={cfg.get('window', float('nan')):.{precision}e}")
+    if 'half_width' in cfg:
+        print(f"{prefix} * half_width={cfg['half_width']:.6f}  "
+              f"spline_max_err={cfg.get('spline_max_err', float('nan')):.3e}")
+    print(f"{prefix} * ============================================================ */")
+    print(f"{prefix}")
+    print(f'{prefix}#include "yars.h"')
+    print(f"{prefix}")
+    print(f"{prefix}YARS_CONST yarsSplineSegF32St {seg_name}[] = {{")
+    for i in range(nseg):
+        print(f"{prefix}    {{ {a[i]:.{precision}e}f, "
+              f"{b[i]:.{precision}e}f, "
+              f"{c[i]:.{precision}e}f, "
+              f"{d[i]:.{precision}e}f }},   /* {i} */")
+    print(f"{prefix}}};")
+    print(f"{prefix}")
+    print(f"{prefix}YARS_CONST yarsCfgF32StVer2 {cfg_name} = {{")
+    print(f"{prefix}    .seg   = {seg_name},")
+    print(f"{prefix}    .nseg  = {nseg}u,")
+    print(f"{prefix}    .ntaps = {ntaps}u,")
+    print(f"{prefix}    .npu   = {npu}u,")
+    print(f"{prefix}}};")
+
+
+def print_cfg2(cfg, prefix='', name='my_cfg', precision=10):
+    """
+    Печатает C-конфигурацию для spline-ресемплера (yarsCfgF32StVer2).
+
+    Генерирует:
+      - YARS_CONST yarsSplineSegF32St <name>_seg[]  (AoS, nseg элементов)
+      - YARS_CONST yarsCfgF32StVer2  <name>_cfg     (инициализатор)
+
+    Args:
+        cfg (dict): Spline configuration from make_filter2.make_filter().
+        prefix (str): Строка, добавляемая перед каждой строкой вывода.
+        name (str): Базовое имя для генерируемых C-символов.
+        precision (int): Число значащих цифр для float-литералов.
+
+    Raises:
+        ValueError: If cfg is invalid or name is not a valid C identifier.
+    """
+    if not name or not name.isidentifier():
+        raise ValueError(
+            f"name must be a valid C identifier, got: {name!r}")
+    if name[0].isdigit():
+        raise ValueError(
+            f"name must not start with a digit: {name!r}")
+
+    _print_c_code_ver2(cfg, prefix=prefix, name=name, precision=precision)
 
 
 # ============================================================================
@@ -500,6 +660,68 @@ def weight(np.ndarray x, dict cfg=None, int mode=YARS_F32):
     return y32
 
 
+def weight2(np.ndarray x, dict cfg):
+    """
+    Compute spline-based filter weights for given phase values.
+
+    This is the second-generation weight function (see yarsCfgF32StVer2
+    in yars.h). The config is the spline config returned by
+    make_filter2.make_filter().
+
+    Args:
+        x (np.ndarray): Array of phase values (floating point).
+        cfg (dict): Spline configuration with keys:
+            'a_fit', 'b_fit', 'c_fit', 'd_fit' (iterables of floats),
+            'ntaps' (int),
+            'npu'   (int),
+            optionally 'n_intervals' (int).
+
+    Returns:
+        np.ndarray: Array of weights (same shape as x, dtype float32).
+    """
+    a, b, c, d, nseg, ntaps, npu = _ver2_seg_arrays(cfg)
+
+    cdef yarsCfgF32StVer2 _cfg
+    cdef yarsSplineSegF32St* _seg = NULL
+    cdef int _nseg = nseg
+    cdef int _i
+    cdef np.ndarray x32
+    cdef float [::1] v_x
+    cdef np.ndarray y32
+    cdef float [::1] v_y
+
+    _seg = <yarsSplineSegF32St*>malloc(
+        nseg * sizeof(yarsSplineSegF32St))
+    if _seg == NULL:
+        raise MemoryError("Failed to allocate spline segments")
+
+    try:
+        for _i in range(nseg):
+            _seg[_i].a = <float>a[_i]
+            _seg[_i].b = <float>b[_i]
+            _seg[_i].c = <float>c[_i]
+            _seg[_i].d = <float>d[_i]
+
+        _cfg.seg   = _seg
+        _cfg.nseg  = <_uint32_t>nseg
+        _cfg.ntaps = <_uint16_t>ntaps
+        _cfg.npu   = <_uint8_t>npu
+
+        x32 = x.astype(np.float32)
+        v_x = x32
+        y32 = np.zeros_like(x32)
+        v_y = y32
+
+        for _i in range(len(x)):
+            v_y[_i] = yars_f32_weight_ver2(&_cfg, v_x[_i])
+
+        return y32
+    finally:
+        if _seg != NULL:
+            free(_seg)
+            _seg = NULL
+
+
 # ============================================================================
 #  Callback adapters
 # ============================================================================
@@ -522,6 +744,36 @@ cdef float _yars_input_cb_float(void * py_object) noexcept:
             raise ValueError('Invalid py_self type (must be subclass of Resampler)!')
 
         py_self = <Resampler>py_object
+
+        callback = py_self._input_cb
+        if not callable(callback):
+            raise ValueError('callback must be callable!')
+
+        return <float>(callback(py_self))
+
+    except Exception as e:
+        print(tb.format_exc())
+        return 0.0
+
+
+cdef float _yars_input_cb_float2(void * py_object) noexcept:
+    """
+    C callback invoked by yars_f32_run_ver2 to obtain the next input sample.
+
+    Same as _yars_input_cb_float but validates the instance against
+    Resampler2.
+
+    Args:
+        py_object (void *): Pointer to a Python Resampler2 instance.
+
+    Returns:
+        float: Next input sample.
+    """
+    try:
+        if not isinstance(<object>py_object, Resampler2):
+            raise ValueError('Invalid py_self type (must be Resampler2)!')
+
+        py_self = <Resampler2>py_object
 
         callback = py_self._input_cb
         if not callable(callback):
@@ -988,3 +1240,182 @@ cdef class Resampler:
             self._i16_state.freq_ratio = <_int32_t>int(value * (2 ** 24))
         else:
             self.state.freq_ratio = <float>value
+
+
+# ============================================================================
+#  Resampler2 class (spline-based f32)
+# ============================================================================
+
+cdef class Resampler2:
+    """
+    Spline-based sample rate converter with fractional delay.
+
+    This is the second-generation resampler. It uses a cubic-spline
+    weight function (see yarsCfgF32StVer2 in yars.h) instead of the
+    polynomial-windowed sinc used by Resampler.
+
+    Attributes:
+        ntaps (int): Number of filter taps (read‑only).
+        ratio (float): Current input‑to‑output frequency ratio (f_in / f_out).
+            Can be changed dynamically during processing.
+
+    Notes:
+        The config must be a spline config returned by
+        make_filter2.make_filter(). The internal ring buffer size is
+        automatically set to ntaps * YARS_MAX_RATIO.
+
+    Examples:
+        >>> from make_filter2 import make_filter
+        >>> from yarspy import Resampler2
+        >>> cfg, *_ = make_filter(79, 100.0, oversample=2000, npu=16,
+        ...                       verbose=False)
+        >>> def source(res):
+        ...     return np.random.randn()
+        >>> res = Resampler2(input_cb=source, ratio=1.5, cfg=cfg)
+        >>> for _ in range(10):
+        ...     out = res()
+        ...     print(out)
+    """
+
+    # ---------- Float ver2 (spline) state and config ----------
+    cdef yarsStateF32St state
+    cdef yarsCfgF32StVer2 cfg
+    cdef yarsSplineSegF32St* _seg
+    cdef float* _ring
+    cdef int _nseg
+    cdef int _ring_len
+    cdef object _input_cb
+
+    # --------------------------------------------------------------------------
+    def __cinit__(self, input_cb=None, ratio=1.0, cfg=None):
+        """
+        Инициализация указателей нулями (вызывается до __init__).
+        """
+        self._seg = NULL
+        self._ring = NULL
+        self._nseg = 0
+        self._ring_len = 0
+
+    # --------------------------------------------------------------------------
+    def __init__(self, input_cb=None, ratio=1.0, cfg=None):
+        """
+        Initialize the spline-based resampler.
+
+        Args:
+            input_cb (callable, optional): A callable that returns the next
+                input sample as a float. The callable receives this Resampler2
+                instance as its only argument. Defaults to None, which will
+                cause a ValueError when the resampler is called.
+            ratio (float, optional): Initial frequency ratio (f_in / f_out).
+                Defaults to 1.0.
+            cfg (dict): Spline configuration from make_filter2.make_filter()
+                with keys 'a_fit', 'b_fit', 'c_fit', 'd_fit', 'ntaps', 'npu'
+                (and optionally 'n_intervals'). Required.
+
+        Raises:
+            ValueError: If cfg is None or invalid.
+            MemoryError: If memory allocation fails.
+        """
+        cdef:
+            size_t ring_size
+            int i
+
+        self._input_cb = input_cb
+
+        if cfg is None:
+            raise ValueError(
+                "Resampler2 requires a spline config "
+                "(e.g. from make_filter2.make_filter)")
+
+        a, b, c, d, nseg, ntaps, npu = _ver2_seg_arrays(cfg)
+        ...
+
+        self._nseg = nseg
+        self._seg = <yarsSplineSegF32St*>malloc(
+            nseg * sizeof(yarsSplineSegF32St))
+        if self._seg == NULL:
+            raise MemoryError("Failed to allocate spline segments")
+        for i in range(nseg):
+            self._seg[i].a = <float>a[i]
+            self._seg[i].b = <float>b[i]
+            self._seg[i].c = <float>c[i]
+            self._seg[i].d = <float>d[i]
+
+        self.cfg.seg   = self._seg
+        self.cfg.nseg  = <_uint32_t>nseg
+        self.cfg.ntaps = <_uint16_t>ntaps
+        self.cfg.npu   = <_uint8_t>npu
+
+        # Ring buffer (same as f32)
+        self._ring_len = ntaps * YARS_MAX_RATIO
+        ring_size = self._ring_len * sizeof(float)
+        self._ring = <float*>malloc(ring_size)
+        if not self._ring:
+            free(self._seg)
+            self._seg = NULL
+            self._nseg = 0
+            raise MemoryError("Failed to allocate ring buffer")
+        memset(self._ring, 0, ring_size)
+        self.state.ring = self._ring
+
+        # State
+        self.state.freq_ratio = <float>ratio
+        self.state.phase = 0.0
+        self.state.index = 0
+
+    # --------------------------------------------------------------------------
+    def __dealloc__(self):
+        """Освобождение выделенной памяти."""
+        if self._seg:
+            free(self._seg)
+            self._seg = NULL
+            self._nseg = 0
+        if self._ring:
+            free(self._ring)
+            self._ring = NULL
+
+    # --------------------------------------------------------------------------
+    def __call__(self):
+        """
+        Compute the next output sample.
+
+        This method advances the resampler by one output sample. It will
+        internally fetch as many input samples as needed via the callback.
+
+        Returns:
+            float: Next output sample.
+
+        Raises:
+            ValueError: If no input callback was provided.
+        """
+        if self._input_cb is None:
+            raise ValueError("No input callback provided.")
+
+        return yars_f32_run_ver2(&self.cfg, &self.state,
+                                 _yars_input_cb_float2, <void *>self)
+
+    # --------------------------------------------------------------------------
+    @property
+    def ntaps(self):
+        """
+        int: Number of filter taps (read‑only).
+        """
+        return self.cfg.ntaps
+
+    # --------------------------------------------------------------------------
+    @property
+    def ratio(self):
+        """
+        float: Current input‑to‑output frequency ratio (f_in / f_out).
+        """
+        return self.state.freq_ratio
+
+    @ratio.setter
+    def ratio(self, value):
+        """
+        Set the frequency ratio dynamically.
+
+        Args:
+            value (float): New ratio (must be positive).
+        """
+        self.state.freq_ratio = <float>value

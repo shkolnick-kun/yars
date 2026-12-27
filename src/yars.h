@@ -685,7 +685,8 @@ static inline float yars_f32_weight_ver2(YARS_CONST yarsCfgF32StVer2 * cfg, floa
 {
     float ax = (x >= 0.0f) ? x : -x;
 
-    if (!(ax >= 0.0f)) {
+    if (!(ax >= 0.0f))
+    {
         return 0.0f;   /* NaN */
     }
 
@@ -693,11 +694,13 @@ static inline float yars_f32_weight_ver2(YARS_CONST yarsCfgF32StVer2 * cfg, floa
 
     uint32_t i  = (uint32_t)ax;
 
-    if (i >= cfg->nseg) {
-        return 0.0f;
+    if (i >= cfg->nseg)
+    {
+        YARS_CONST yarsSplineSegF32St * s = cfg->seg + cfg->nseg - 1;
+        return s->a + s->b + s->c + s->d;
     }
 
-    float    fx = ax - (float)i;
+    float fx = ax - (float)i;
 
     YARS_CONST yarsSplineSegF32St * s = cfg->seg + i;
     return s->a + fx * (s->b + fx * (s->c + fx * s->d));

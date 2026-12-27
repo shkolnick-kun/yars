@@ -10,33 +10,34 @@ x >= 0 (as in approx_weight.py). The resulting weight function is
 w_spline(x) = spline(abs(x)), and it is used for impulse-response
 generation and filter measurement.
 
+Spline representation
+---------------------
+The spline is built in NODE UNITS, exactly as evaluated by the C code
+(yars_f32_weight_ver2 in yars.h):
+
+    u = |x| * npu
+    j = floor(u)                       # interval index
+    t = u - j                          # local coordinate in [0, 1)
+    w = a_fit[j] + t*(b_fit[j] + t*(c_fit[j] + t*d_fit[j]))
+
+The node grid is uniform: 0, 1, ..., n_intervals (node units), so no
+explicit `nodes` array is needed (neither in Python nor in C).
+
 Legacy-compatible API:
     config, stop_atten, stop_start, minus3db, f_scaled, m = make_filter(...)
 
-The returned `config` has the same keys as in make_filter.py:
-    {'fudge', 'window', 'ntaps', 'poly'}
-where `poly` is a float32 array of spline interval coefficients suitable
-for a Horner-style evaluation in C (see below).
-
-Spline representation returned in `config` (in addition to legacy keys):
-    'npu'        : int, spline nodes per unit (density of the node grid)
-    'nodes'      : float64 ndarray, spline node abscissae (0..N)
-    'a_fit'      : float64 ndarray, per-interval constant coefficients
-    'b_fit'      : float64 ndarray, per-interval linear coefficients
-    'c_fit'      : float64 ndarray, per-interval quadratic coefficients
-    'd_fit'      : float64 ndarray, per-interval cubic coefficients
-    'half_width' : float, right edge of the window in x units
-    'h_node'     : float, node-grid step (1/npu)
-
-For C export the weight function becomes:
-    static inline double w_spline(double x) {
-        double ax = fabs(x);
-        int j = (int)floor(ax / h_node);
-        if (j < 0) j = 0;
-        if (j >= n_intervals) j = n_intervals - 1;
-        double dx = ax - nodes[j];
-        return a_fit[j] + dx*(b_fit[j] + dx*(c_fit[j] + dx*d_fit[j]));
-    }
+The returned `config` has the legacy keys:
+    {'fudge', 'window', 'ntaps'}
+plus the spline extension keys:
+    'npu'         : int, spline nodes per unit (density of the node grid)
+    'a_fit'       : float64 ndarray, per-interval constant coefficients
+    'b_fit'       : float64 ndarray, per-interval linear coefficients
+    'c_fit'       : float64 ndarray, per-interval quadratic coefficients
+    'd_fit'       : float64 ndarray, per-interval cubic coefficients
+    'half_width'  : int, right edge of the window in x units
+    'n_intervals' : int, number of intervals (= len(a_fit))
+    'spline_max_err' : float, max |spline - exact| on the query grid
+    'minus3db', 'stop_start', 'stop_atten' : filter response params
 
 All internal computations use np.float64.
 """
@@ -168,18 +169,26 @@ def _measure_filter(f, atten):
     return stop_atten, float(stop_band_start), float(minus_3db_interp)
 
 
-
 # ---------------------------------------------------------------------------
-# Spline construction on x >= 0
+# Spline construction on x >= 0 (node units, like the C side)
 # ---------------------------------------------------------------------------
 def _build_spline_weight(w_exact, half_width, npu, oversample,
                          fitter_cls=SplineWLS,
                          fitter_kwargs=None):
     """
     Build a cubic-spline approximation of the exact weight w_exact(x)
-    on the uniform grid x in [0, N], N = floor(half_width), step 1/npu.
+    on x in [0, N], N = floor(half_width).
 
-    The spline is fit on x >= 0 (the weight is even, so w(-x) = w(x)).
+    The spline is fit in NODE UNITS (u = x * npu), on the uniform node
+    grid 0, 1, ..., N*npu, so that the resulting coefficients are directly
+    usable by yars_f32_weight_ver2 in yars.h:
+
+        u = |x| * npu
+        j = floor(u)
+        t = u - j
+        w = a_fit[j] + t*(b_fit[j] + t*(c_fit[j] + t*d_fit[j]))
+
+    The weight is even, so only x >= 0 is fit.
 
     Args:
         w_exact       : callable, exact weight function w(x) (float64)
@@ -191,9 +200,9 @@ def _build_spline_weight(w_exact, half_width, npu, oversample,
 
     Returns:
         dict with keys:
-            'nodes'      : float64 ndarray, spline node abscissae (0..N)
-            'h_node'     : float, node-grid step (1/npu)
+            'npu'        : int, nodes per unit
             'a_fit'..'d_fit' : float64 ndarray, per-interval coefficients
+                               (node units)
             'weights'    : float64 ndarray, raw basis weights (n+2,)
             'max_err'    : float, max |spline - exact| on the query grid
             'n_intervals': int, number of intervals (= len(a_fit))
@@ -207,11 +216,11 @@ def _build_spline_weight(w_exact, half_width, npu, oversample,
     if N < 1:
         raise ValueError("half_width < 1: cannot build a spline grid")
 
-    h_node = 1.0 / npu
+    # Uniform node grid in NODE UNITS: 0, 1, ..., N*npu
     n_nodes = N * npu
-    nodes = np.linspace(0.0, float(N), n_nodes + 1, dtype=np.float64)
+    nodes = np.arange(n_nodes + 1, dtype=np.float64)
 
-    # LP/LS query grid: M_QUERY = oversample subintervals per unit
+    # LP/LS query grid: M_QUERY = oversample subintervals per unit (x units)
     M_QUERY = int(oversample)
     if M_QUERY <= npu:
         raise ValueError(
@@ -219,21 +228,23 @@ def _build_spline_weight(w_exact, half_width, npu, oversample,
     n_seg = N * M_QUERY
     x_query = np.linspace(0.0, float(N), n_seg + 1, dtype=np.float64)
 
+    # Query abscissae in NODE UNITS for the fit
+    u_query = x_query * float(npu)
+
     y_query = w_exact(x_query)
 
     if fitter_kwargs is None:
         fitter_kwargs = {}
     ap = fitter_cls(nodes, **fitter_kwargs)
-    ap.fit(x_query, y_query)
+    ap.fit(u_query, y_query)
 
     # Diagnostic error on the query grid (already the fit criterion,
     # but recompute for LS to get max |err| rather than rms).
-    y_hat_q = ap.predict(x_query)
+    y_hat_q = ap.predict(u_query)
     max_err = float(np.max(np.abs(y_hat_q - y_query)))
 
     return {
-        'nodes':       nodes,
-        'h_node':      float(h_node),
+        'npu':         int(npu),
         'a_fit':       ap.a_fit.copy(),
         'b_fit':       ap.b_fit.copy(),
         'c_fit':       ap.c_fit.copy(),
@@ -248,34 +259,33 @@ def _build_spline_weight(w_exact, half_width, npu, oversample,
 # ---------------------------------------------------------------------------
 # Weight function factory: spline-based, evaluated at abs(x)
 # ---------------------------------------------------------------------------
-def _make_spline_weight_fn(spline, half_width):
+def _make_spline_weight_fn(spline):
     """
-    Build a callable w_spline(x) = spline.predict(abs(x)).
+    Build a callable w_spline(x) = spline value at |x|, evaluated exactly
+    like yars_f32_weight_ver2 in yars.h (node units, j = floor(u),
+    t = u - j).
 
-    Outside the spline domain the spline clamps to the last interval
-    (predict uses bisect_right), which is fine because for |x| > half_width
-    the exact Kaiser window is zero; the spline's last value near half_width
-    is already ~0.
+    The spline domain is [0, n_intervals] in node units. Outside it the
+    spline clamps to the last interval (same as the C code, where i is
+    clamped/zeroed — note the C code returns 0 for i >= nseg; here we
+    clamp, which is fine for |x| beyond half_width where the exact
+    Kaiser window is already ~0).
     """
-    nodes = spline['nodes']
-    h_node = spline['h_node']
     a_fit = spline['a_fit']
     b_fit = spline['b_fit']
     c_fit = spline['c_fit']
     d_fit = spline['d_fit']
+    npu   = spline['npu']
     n_int = len(a_fit)
 
     def w_spline(x):
         x = np.asarray(x, dtype=np.float64)
         ax = np.abs(x)
-        # interval index by uniform grid
-        j = np.floor(ax / h_node).astype(np.int64)
+        u = ax * float(npu)
+        j = np.floor(u).astype(np.int64)
         j = np.clip(j, 0, n_int - 1)
-        dx = ax - nodes[j]
-        return (a_fit[j]
-                + dx * (b_fit[j]
-                + dx * (c_fit[j]
-                + dx * d_fit[j])))
+        t = u - j
+        return (a_fit[j] + t * (b_fit[j] + t * (c_fit[j] + t * d_fit[j])))
 
     return w_spline
 
@@ -307,9 +317,10 @@ def make_filter(taps, attenuation, oversample=1000, npu=8,
     """
     Design a windowed-sinc low-pass filter using a cubic-spline weight.
 
-    Full analogue of make_filter.py: same return tuple, same config keys,
-    but the weight function is a spline approximation of the exact
-    double-precision Kaiser-windowed sinc from make_filter_next.py.
+    Full analogue of make_filter.py: same return tuple, same legacy config
+    keys, but the weight function is a spline approximation of the exact
+    double-precision Kaiser-windowed sinc. The spline is built in NODE
+    UNITS, exactly as evaluated by the C code (yars_f32_weight_ver2).
 
     Args:
         taps        : number of filter taps (odd; even is rounded up)
@@ -322,12 +333,12 @@ def make_filter(taps, attenuation, oversample=1000, npu=8,
 
     Returns:
         config      : dict with legacy keys + spline arrays:
-                        'fudge', 'window', 'ntaps', 'poly',
-                        'npu', 'nodes', 'a_fit', 'b_fit', 'c_fit', 'd_fit',
-                        'half_width', 'h_node'
-                      'poly' is a float32 array = concatenation
-                      [a_fit, b_fit, c_fit, d_fit] for convenience;
-                      the per-interval arrays above are the canonical form.
+                        'fudge', 'window', 'ntaps',
+                        'npu', 'a_fit', 'b_fit', 'c_fit', 'd_fit',
+                        'half_width', 'n_intervals', 'spline_max_err',
+                        'minus3db', 'stop_start', 'stop_atten'
+                      (no 'nodes'/'h_node': the node grid is uniform,
+                      j = floor(u), t = u - j)
         stop_atten  : achieved stop-band attenuation (dB)
         stop_start  : normalised stop-band start frequency
         minus3db    : normalised -3 dB frequency
@@ -362,7 +373,7 @@ def make_filter(taps, attenuation, oversample=1000, npu=8,
             wfn_exact, half_width, npu, oversample,
             fitter_cls=fitter_cls, fitter_kwargs=fitter_kwargs)
 
-        wfn_spline = _make_spline_weight_fn(spline, half_width)
+        wfn_spline = _make_spline_weight_fn(spline)
         f, x, _ = _generate_impulse_response_spline(
             taps, oversample, wfn_spline)
         sa, ss, m3 = _measure_filter(f, attenuation)
@@ -454,16 +465,13 @@ def make_filter(taps, attenuation, oversample=1000, npu=8,
         'stop_start': oversample * stop_start * 2.0,
         'stop_atten': stop_atten,
 
-        #'poly':   poly,
-        # spline extension keys
+        # spline extension keys (node units, as in C)
         'npu':         int(npu),
-        'nodes':       spline['nodes'].astype(np.float64),
         'a_fit':       spline['a_fit'].astype(np.float64),
         'b_fit':       spline['b_fit'].astype(np.float64),
         'c_fit':       spline['c_fit'].astype(np.float64),
         'd_fit':       spline['d_fit'].astype(np.float64),
         'half_width':  int(half_width),
-        'h_node':      float(spline['h_node']),
         'n_intervals': int(spline['n_intervals']),
         'spline_max_err': float(spline['max_err']),
     }
@@ -479,7 +487,6 @@ def make_filter(taps, attenuation, oversample=1000, npu=8,
         print(f"#   Fudge            : {fudge:.10e}")
         print(f"#   Window factor    : {wf:.10e}")
         print(f"#   npu              : {npu}")
-        print(f"#   nodes            : {len(spline['nodes'])}")
         print(f"#   intervals        : {spline['n_intervals']}")
         print(f"#   spline max err   : {spline['max_err']:.6e}")
 
@@ -593,6 +600,7 @@ def plot_weight_comparison(w_exact, w_spline, half_width, n_points=8001,
     else:
         return fig
 
+
 def write_filter_c(config, filename=None, name_prefix="yars_f32",
                    f_scaled=None, m=None, precision=10,
                    header_comment=True):
@@ -603,6 +611,9 @@ def write_filter_c(config, filename=None, name_prefix="yars_f32",
     Generates:
       - YARS_CONST yarsSplineSegF32St <prefix>_seg[]      (AoS, nseg elements)
       - YARS_CONST yarsCfgF32StVer2  <prefix>_cfg   (initializer)
+
+    The coefficients a_fit..d_fit are already in NODE UNITS (same convention
+    as yars_f32_weight_ver2), so they are emitted as-is.
 
     Args:
         config        : dict returned by make_filter()
@@ -626,7 +637,7 @@ def write_filter_c(config, filename=None, name_prefix="yars_f32",
         - All float literals carry the 'f' suffix (no double->float
           narrowing).
         - 'nodes' is NOT emitted: the spline grid is uniform, so the C
-          side computes the interval index and fractional offset from x.
+          side computes the interval index and local coordinate from x.
         - 'fudge' / 'window' are NOT part of the C config: they are
           already baked into the spline coefficients at generation time.
     """
@@ -716,6 +727,7 @@ def write_filter_c(config, filename=None, name_prefix="yars_f32",
 
     return out
 
+
 # ---------------------------------------------------------------------------
 # Self-test / demo
 # ---------------------------------------------------------------------------
@@ -723,7 +735,7 @@ if __name__ == "__main__":
     taps = 79
     attenuation = 100.0
     oversample = 2000
-    npu = 8
+    npu = 16
 
     config, stop_atten, stop_start, minus3db, f_scaled, m = make_filter(
         taps, attenuation, oversample=oversample, npu=npu,
@@ -733,7 +745,6 @@ if __name__ == "__main__":
     print(f"# spline max err: {config['spline_max_err']:.6e}")
 
     # Reconstruct the exact and spline weights for comparison
-    from make_filter_next import _make_weight_fn, _compute_N_wf
     N, wf = _compute_N_wf(taps, oversample)
     half_width = 1.0 / wf
     w_exact = _make_weight_fn(taps, attenuation, oversample,
@@ -741,14 +752,13 @@ if __name__ == "__main__":
 
     # Build the spline weight from config (same logic as _make_spline_weight_fn)
     spline_view = {
-        'nodes': config['nodes'],
-        'h_node': config['h_node'],
         'a_fit': config['a_fit'],
         'b_fit': config['b_fit'],
         'c_fit': config['c_fit'],
         'd_fit': config['d_fit'],
+        'npu':   config['npu'],
     }
-    w_spline = _make_spline_weight_fn(spline_view, half_width)
+    w_spline = _make_spline_weight_fn(spline_view)
 
     # Plot both views
     target = 0.5 / oversample
@@ -758,8 +768,5 @@ if __name__ == "__main__":
     fig2 = plot_filter(
         f_scaled / oversample, attenuation, stop_start, minus3db, target,
         title_suffix=f'spline weight, npu={npu}')
-
-    # Print C export (uncomment to see)
-    # print_filter_c(config, f_scaled, m)
 
     plt.show()
