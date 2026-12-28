@@ -467,10 +467,11 @@ def make_filter(taps, attenuation, oversample=1000, npu=8,
 
         # spline extension keys (node units, as in C)
         'npu':         int(npu),
-        'a_fit':       spline['a_fit'].astype(np.float64),
-        'b_fit':       spline['b_fit'].astype(np.float64),
-        'c_fit':       spline['c_fit'].astype(np.float64),
-        'd_fit':       spline['d_fit'].astype(np.float64),
+        # Multiply by fudge as max(f_scaled) is fudge, not 1.0!!!
+        'a_fit':       spline['a_fit'].astype(np.float64) * fudge,
+        'b_fit':       spline['b_fit'].astype(np.float64) * fudge,
+        'c_fit':       spline['c_fit'].astype(np.float64) * fudge,
+        'd_fit':       spline['d_fit'].astype(np.float64) * fudge,
         'half_width':  int(half_width),
         'n_intervals': int(spline['n_intervals']),
         'spline_max_err': float(spline['max_err']),
@@ -555,51 +556,6 @@ def plot_filter(f, atten, stop_band_start, minus3db, target,
         return None
     else:
         return fig
-
-
-def plot_weight_comparison(w_exact, w_spline, half_width, n_points=8001,
-                           filename=None, title_suffix=""):
-    """
-    Plot exact vs spline weight functions on x >= 0, and their difference.
-    """
-    x = np.linspace(0.0, half_width, n_points)
-    ye = w_exact(x)
-    ys = w_spline(x)
-    err = ys - ye
-
-    fig, axes = plt.subplots(2, 1, figsize=(11, 8), sharex=True)
-
-    ax = axes[0]
-    ax.plot(x, ye, 'k-', lw=1.2, label='w(x) exact')
-    ax.plot(x, ys, 'r--', lw=1.0, label='w_spline(x)')
-    ax.axvline(half_width, color='g', ls=':', lw=0.8,
-               label='half_width')
-    ax.set_ylabel('w(x)')
-    title = 'Weight approximation'
-    if title_suffix:
-        title += f' ({title_suffix})'
-    ax.set_title(title)
-    ax.grid(True)
-    ax.legend()
-
-    ax = axes[1]
-    ax.plot(x, err, 'b-', lw=1.0)
-    ax.axhline(0, color='k', lw=0.5)
-    ax.axhline(np.max(np.abs(err)), color='r', ls=':', lw=0.8)
-    ax.axhline(-np.max(np.abs(err)), color='r', ls=':', lw=0.8)
-    ax.set_xlabel('x (input-sample units, x >= 0)')
-    ax.set_ylabel('error')
-    ax.set_title(f'max|error| = {np.max(np.abs(err)):.3e}')
-    ax.grid(True)
-
-    plt.tight_layout()
-    if filename:
-        fig.savefig(filename, dpi=300, bbox_inches='tight')
-        print(f"Plot saved to {filename}")
-        return None
-    else:
-        return fig
-
 
 def write_filter_c(config, filename=None, name_prefix="yars_f32",
                    f_scaled=None, m=None, precision=10,
@@ -744,27 +700,8 @@ if __name__ == "__main__":
     print("\n# config keys:", list(config.keys()))
     print(f"# spline max err: {config['spline_max_err']:.6e}")
 
-    # Reconstruct the exact and spline weights for comparison
-    N, wf = _compute_N_wf(taps, oversample)
-    half_width = 1.0 / wf
-    w_exact = _make_weight_fn(taps, attenuation, oversample,
-                              config['fudge'], N, wf)
-
-    # Build the spline weight from config (same logic as _make_spline_weight_fn)
-    spline_view = {
-        'a_fit': config['a_fit'],
-        'b_fit': config['b_fit'],
-        'c_fit': config['c_fit'],
-        'd_fit': config['d_fit'],
-        'npu':   config['npu'],
-    }
-    w_spline = _make_spline_weight_fn(spline_view)
-
     # Plot both views
     target = 0.5 / oversample
-    fig1 = plot_weight_comparison(
-        w_exact, w_spline, half_width,
-        title_suffix=f'npu={npu}, oversample={oversample}')
     fig2 = plot_filter(
         f_scaled / oversample, attenuation, stop_start, minus3db, target,
         title_suffix=f'spline weight, npu={npu}')

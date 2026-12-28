@@ -185,7 +185,7 @@ def plot_filter(f, atten, stop_band_start, minus3db, target, filename=None):
     current = 0.025
     for i, f_val in enumerate(freq_norm):
         if f_val >= current:
-            print(f"#   freq = {2.0 * f_val:.3f}, level = {spec_db[i]:.2f}")
+            print(f"#   freq = {2.0 * f_val:.3f}, level = {spec_db[i]:.3f}")
             current += 0.025
             if current > 0.6:
                 break

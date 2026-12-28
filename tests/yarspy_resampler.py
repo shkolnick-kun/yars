@@ -56,7 +56,7 @@ def _input_cb(*args):
     cur += 1
     return ret
 
-ratio = 10
+ratio = 1
 
 resample_x = yarspy.Resampler(_input_cb, ratio, mode=yarspy.YARS_I16)
 

@@ -484,7 +484,7 @@ typedef struct {
  * \brief Declare a ring buffer with default size (79 taps) for i16.
  * \param buf Name of the buffer variable.
  */
-#define YARS_I16_DEFAULT_RING(buf) YARS_I16_RING(buf, 79)
+#define YARS_I16_DEFAULT_RING(buf) YARS_I16_RING(buf, 79) = {0}
 
 /**
  * \brief Initializer for an i16 resampler state.
@@ -673,6 +673,8 @@ typedef struct {
     YARS_CONST uint16_t ntaps;           /**< Number of filter taps */
     YARS_CONST uint8_t  npu;             /**< Spline nodes per unit x */
 } yarsCfgF32StVer2;
+
+extern YARS_CONST yarsCfgF32StVer2 yars2_f32_def_cfg;
 
 /**
  * \brief Compute a filter tap weight (f32) using cubic-spline interpolation.

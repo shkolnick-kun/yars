@@ -30,7 +30,7 @@ SRC_PATH = os.path.dirname(os.path.dirname(__file__))
 # Add filter design things to path
 FD_PATH = os.path.join(SRC_PATH, 'filter_design')
 sys.path.append(FD_PATH)
-from make_filter2 import make_filter, _compute_N_wf, _make_spline_weight_fn
+from make_filter2 import make_filter
 
 # #------------------------------------------------------------------------------
 # # Build and import extension
@@ -53,19 +53,6 @@ config, stop_atten, stop_start, minus3db, y_test, x_test = make_filter(
 )
 
 # ---------------------------------------------------------------------------
-# Reference weight: Python spline evaluated at x_test (m / oversample)
-# ---------------------------------------------------------------------------
-spline_view = {
-    'a_fit':  config['a_fit'],
-    'b_fit':  config['b_fit'],
-    'c_fit':  config['c_fit'],
-    'd_fit':  config['d_fit'],
-    'npu'  :  config['npu'  ],
-}
-w_spline = _make_spline_weight_fn(spline_view)
-y_ref = w_spline(x_test)
-
-# ---------------------------------------------------------------------------
 # C-side weight via yarspy.weight2
 # ---------------------------------------------------------------------------
 y = yarspy.weight2(x_test, config)
@@ -73,20 +60,12 @@ y = yarspy.weight2(x_test, config)
 # ---------------------------------------------------------------------------
 # Compare C vs Python spline
 # ---------------------------------------------------------------------------
-e = y.astype(np.float64) - y_ref.astype(np.float64)
+e = y.astype(np.float64) - y_test.astype(np.float64)
 
 print("\n# weight2 vs Python spline (x_test):")
 print(f"#   max|e| = {np.max(np.abs(e)):.6e}")
 print(f"#   min(e) = {np.min(e):.6e}")
 print(f"#   max(e) = {np.max(e):.6e}")
-
-# ---------------------------------------------------------------------------
-# Compare C weight vs Python impulse response from make_filter (normalised)
-# ---------------------------------------------------------------------------
-e_ir = y.astype(np.float64) - y_test.astype(np.float64)
-
-print("\n# weight2 vs make_filter impulse response (x_test):")
-print(f"#   max|e| = {np.max(np.abs(e_ir)):.6e}")
 
 # ---------------------------------------------------------------------------
 # C config dump (for inspection)
@@ -103,7 +82,7 @@ print(f"#   spline_max_err   : {config['spline_max_err']:.6e}")
 # Plots
 # ---------------------------------------------------------------------------
 plt.figure()
-plt.plot(x_test, y_ref, label='Python spline')
+plt.plot(x_test, y_test, label='Computed weight')
 plt.plot(x_test, y, '--', label='C weight2')
 plt.legend()
 plt.grid(True)

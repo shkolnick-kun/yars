@@ -36,6 +36,9 @@ function, see `yarsCfgF32StVer2` in yars.h):
     - `Resampler2`    : spline‑based resampler
     - `print_cfg2`    : emit a C config for the spline‑based resampler
 
+Both `weight2` and `Resampler2` accept `cfg=None`, in which case the default
+spline configuration `yars2_f32_def_cfg` (79 taps, npu=16, 100 dB) is used.
+
 Examples:
     >>> import numpy as np
     >>> from yarspy import Resampler, YARS_F32
@@ -45,13 +48,17 @@ Examples:
     >>> output = res()  # get next resampled sample
 
     Second‑generation (spline) usage:
-    >>> from make_filter2 import make_filter
     >>> from yarspy import Resampler2, weight2, print_cfg2
+    >>> # Default config (79 taps, npu=16, 100 dB):
+    >>> w = weight2(x_array)
+    >>> res = Resampler2(input_cb=source, ratio=1.5)
+    >>> out = res()
+    >>> # Or with an explicit spline config:
+    >>> from make_filter2 import make_filter
     >>> cfg, *_ = make_filter(79, 100.0, oversample=2000, npu=16,
     ...                       verbose=False)
     >>> w = weight2(x_array, cfg)
     >>> res = Resampler2(input_cb=source, ratio=1.5, cfg=cfg)
-    >>> out = res()
     >>> print_cfg2(cfg, name='yars_f32_79tap_npu16')
 """
 
@@ -173,6 +180,12 @@ cdef extern from "yars.c":
     cdef _int16_t yars_i16_weight(yarsCfgI16St * cfg, _int32_t x24)
     cdef _int16_t yars_i16_run(yarsCfgI16St * cfg, yarsStateI16St * state,
                                _int16_t (*input_cb)(void *), void * cbarg)
+
+
+# Default spline config for the second-generation resampler.
+# The file is included into the extension TU by Cython.
+cdef extern from "yars2_f32_def_cfg.c":
+    cdef yarsCfgF32StVer2 yars2_f32_def_cfg
 
 
 # ============================================================================
@@ -660,7 +673,7 @@ def weight(np.ndarray x, dict cfg=None, int mode=YARS_F32):
     return y32
 
 
-def weight2(np.ndarray x, dict cfg):
+def weight2(np.ndarray x, dict cfg=None):
     """
     Compute spline-based filter weights for given phase values.
 
@@ -670,43 +683,46 @@ def weight2(np.ndarray x, dict cfg):
 
     Args:
         x (np.ndarray): Array of phase values (floating point).
-        cfg (dict): Spline configuration with keys:
+        cfg (dict, optional): Spline configuration with keys:
             'a_fit', 'b_fit', 'c_fit', 'd_fit' (iterables of floats),
             'ntaps' (int),
             'npu'   (int),
             optionally 'n_intervals' (int).
+            If None, the default configuration (yars2_f32_def_cfg:
+            79 taps, npu=16, 100 dB) is used.
 
     Returns:
         np.ndarray: Array of weights (same shape as x, dtype float32).
     """
-    a, b, c, d, nseg, ntaps, npu = _ver2_seg_arrays(cfg)
-
     cdef yarsCfgF32StVer2 _cfg
     cdef yarsSplineSegF32St* _seg = NULL
-    cdef int _nseg = nseg
+    cdef int _nseg = 0
     cdef int _i
     cdef np.ndarray x32
     cdef float [::1] v_x
     cdef np.ndarray y32
     cdef float [::1] v_y
 
-    _seg = <yarsSplineSegF32St*>malloc(
-        nseg * sizeof(yarsSplineSegF32St))
-    if _seg == NULL:
-        raise MemoryError("Failed to allocate spline segments")
-
-    try:
+    if cfg is None:
+        _cfg = yars2_f32_def_cfg
+    else:
+        a, b, c, d, nseg, ntaps, npu = _ver2_seg_arrays(cfg)
+        _nseg = nseg
+        _seg = <yarsSplineSegF32St*>malloc(
+            nseg * sizeof(yarsSplineSegF32St))
+        if _seg == NULL:
+            raise MemoryError("Failed to allocate spline segments")
         for _i in range(nseg):
             _seg[_i].a = <float>a[_i]
             _seg[_i].b = <float>b[_i]
             _seg[_i].c = <float>c[_i]
             _seg[_i].d = <float>d[_i]
-
         _cfg.seg   = _seg
         _cfg.nseg  = <_uint32_t>nseg
         _cfg.ntaps = <_uint16_t>ntaps
         _cfg.npu   = <_uint8_t>npu
 
+    try:
         x32 = x.astype(np.float32)
         v_x = x32
         y32 = np.zeros_like(x32)
@@ -1260,21 +1276,25 @@ cdef class Resampler2:
             Can be changed dynamically during processing.
 
     Notes:
-        The config must be a spline config returned by
-        make_filter2.make_filter(). The internal ring buffer size is
+        If `cfg` is None, the default configuration `yars2_f32_def_cfg`
+        (79 taps, npu=16, 100 dB) is used. The internal ring buffer size is
         automatically set to ntaps * YARS_MAX_RATIO.
 
     Examples:
-        >>> from make_filter2 import make_filter
         >>> from yarspy import Resampler2
-        >>> cfg, *_ = make_filter(79, 100.0, oversample=2000, npu=16,
-        ...                       verbose=False)
         >>> def source(res):
         ...     return np.random.randn()
-        >>> res = Resampler2(input_cb=source, ratio=1.5, cfg=cfg)
+        >>> # Default config (79 taps, npu=16, 100 dB)
+        >>> res = Resampler2(input_cb=source, ratio=1.5)
         >>> for _ in range(10):
         ...     out = res()
         ...     print(out)
+
+        Or with an explicit spline config:
+        >>> from make_filter2 import make_filter
+        >>> cfg, *_ = make_filter(79, 100.0, oversample=2000, npu=16,
+        ...                       verbose=False)
+        >>> res = Resampler2(input_cb=source, ratio=1.5, cfg=cfg)
     """
 
     # ---------- Float ver2 (spline) state and config ----------
@@ -1308,52 +1328,58 @@ cdef class Resampler2:
                 cause a ValueError when the resampler is called.
             ratio (float, optional): Initial frequency ratio (f_in / f_out).
                 Defaults to 1.0.
-            cfg (dict): Spline configuration from make_filter2.make_filter()
-                with keys 'a_fit', 'b_fit', 'c_fit', 'd_fit', 'ntaps', 'npu'
-                (and optionally 'n_intervals'). Required.
+            cfg (dict, optional): Spline configuration from
+                make_filter2.make_filter() with keys 'a_fit', 'b_fit',
+                'c_fit', 'd_fit', 'ntaps', 'npu' (and optionally
+                'n_intervals'). If None, the default configuration
+                (yars2_f32_def_cfg: 79 taps, npu=16, 100 dB) is used.
 
         Raises:
-            ValueError: If cfg is None or invalid.
+            ValueError: If cfg is invalid.
             MemoryError: If memory allocation fails.
         """
         cdef:
             size_t ring_size
             int i
+            int ntaps
 
         self._input_cb = input_cb
 
         if cfg is None:
-            raise ValueError(
-                "Resampler2 requires a spline config "
-                "(e.g. from make_filter2.make_filter)")
+            # Default static config: seg points to static array, not ours
+            self.cfg = yars2_f32_def_cfg
+            self._seg = NULL
+            self._nseg = 0
+            ntaps = <int>self.cfg.ntaps
+        else:
+            a, b, c, d, nseg, ntaps_py, npu = _ver2_seg_arrays(cfg)
+            ntaps = ntaps_py
 
-        a, b, c, d, nseg, ntaps, npu = _ver2_seg_arrays(cfg)
-        ...
+            self._nseg = nseg
+            self._seg = <yarsSplineSegF32St*>malloc(
+                nseg * sizeof(yarsSplineSegF32St))
+            if self._seg == NULL:
+                raise MemoryError("Failed to allocate spline segments")
+            for i in range(nseg):
+                self._seg[i].a = <float>a[i]
+                self._seg[i].b = <float>b[i]
+                self._seg[i].c = <float>c[i]
+                self._seg[i].d = <float>d[i]
 
-        self._nseg = nseg
-        self._seg = <yarsSplineSegF32St*>malloc(
-            nseg * sizeof(yarsSplineSegF32St))
-        if self._seg == NULL:
-            raise MemoryError("Failed to allocate spline segments")
-        for i in range(nseg):
-            self._seg[i].a = <float>a[i]
-            self._seg[i].b = <float>b[i]
-            self._seg[i].c = <float>c[i]
-            self._seg[i].d = <float>d[i]
-
-        self.cfg.seg   = self._seg
-        self.cfg.nseg  = <_uint32_t>nseg
-        self.cfg.ntaps = <_uint16_t>ntaps
-        self.cfg.npu   = <_uint8_t>npu
+            self.cfg.seg   = self._seg
+            self.cfg.nseg  = <_uint32_t>nseg
+            self.cfg.ntaps = <_uint16_t>ntaps
+            self.cfg.npu   = <_uint8_t>npu
 
         # Ring buffer (same as f32)
         self._ring_len = ntaps * YARS_MAX_RATIO
         ring_size = self._ring_len * sizeof(float)
         self._ring = <float*>malloc(ring_size)
         if not self._ring:
-            free(self._seg)
-            self._seg = NULL
-            self._nseg = 0
+            if self._seg:
+                free(self._seg)
+                self._seg = NULL
+                self._nseg = 0
             raise MemoryError("Failed to allocate ring buffer")
         memset(self._ring, 0, ring_size)
         self.state.ring = self._ring

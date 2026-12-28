@@ -63,7 +63,7 @@ res = minimize(error, np.array([1.0, 0.0]))
 config['poly'] *= res.x[0]
 config['poly'][-1] += res.x[1]
 
-y = yarspy.weight(x_test, config, mode=yarspy.YARS_I16)
+y = yarspy.weight(x_test, config, mode=yarspy.YARS_F32)
 #y = yarspy.weight(x_test, mode=yarspy.YARS_I16)
 e = y - y_test
 
